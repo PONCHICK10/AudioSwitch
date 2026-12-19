@@ -1,0 +1,802 @@
+name: Build AudioSwitch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Create folders
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src | Out-Null
+          New-Item -ItemType Directory -Force -Path output | Out-Null
+
+      - name: Generate monochrome icons
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+
+          function Create-AudioIcon {
+              param(
+                  [string]$File,
+                  [int]$Mode
+              )
+
+              $bitmap = New-Object System.Drawing.Bitmap(64,64)
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+
+              try {
+                  $graphics.SmoothingMode =
+                      [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+
+                  $graphics.Clear(
+                      [System.Drawing.Color]::Transparent
+                  )
+
+                  if ($Mode -eq 0) {
+                      $background = [System.Drawing.Color]::FromArgb(18,18,20)
+                      $foreground = [System.Drawing.Color]::White
+                  }
+                  elseif ($Mode -eq 1) {
+                      $background = [System.Drawing.Color]::White
+                      $foreground = [System.Drawing.Color]::FromArgb(15,15,17)
+                  }
+                  else {
+                      $background = [System.Drawing.Color]::FromArgb(100,100,105)
+                      $foreground = [System.Drawing.Color]::White
+                  }
+
+                  $bgBrush = [System.Drawing.SolidBrush]::new($background)
+                  $fgBrush = [System.Drawing.SolidBrush]::new($foreground)
+                  $pen = [System.Drawing.Pen]::new($foreground,5)
+                  $outline = [System.Drawing.Pen]::new($foreground,2)
+
+                  $pen.StartCap =
+                      [System.Drawing.Drawing2D.LineCap]::Round
+
+                  $pen.EndCap =
+                      [System.Drawing.Drawing2D.LineCap]::Round
+
+                  $graphics.FillEllipse($bgBrush,2,2,60,60)
+                  $graphics.DrawEllipse($outline,2,2,60,60)
+
+                  if ($Mode -eq 0) {
+                      $graphics.DrawArc($pen,14,13,36,38,180,180)
+
+                      $graphics.DrawLine($pen,14,32,14,42)
+                      $graphics.DrawLine($pen,50,32,50,42)
+
+                      $graphics.FillRectangle($fgBrush,15,30,10,18)
+                      $graphics.FillRectangle($fgBrush,39,30,10,18)
+                  }
+                  elseif ($Mode -eq 1) {
+                      $points = [System.Drawing.Point[]]@(
+                          [System.Drawing.Point]::new(11,26),
+                          [System.Drawing.Point]::new(22,26),
+                          [System.Drawing.Point]::new(33,15),
+                          [System.Drawing.Point]::new(33,49),
+                          [System.Drawing.Point]::new(22,38),
+                          [System.Drawing.Point]::new(11,38)
+                      )
+
+                      $graphics.FillPolygon($fgBrush,$points)
+                      $graphics.DrawArc($pen,29,23,15,18,-55,110)
+                      $graphics.DrawArc($pen,24,15,29,34,-55,110)
+                  }
+                  else {
+                      $graphics.DrawLine($pen,17,25,47,25)
+                      $graphics.DrawLine($pen,17,39,47,39)
+                  }
+
+                  $handle = $bitmap.GetHicon()
+                  $icon = [System.Drawing.Icon]::FromHandle($handle)
+                  $stream = [System.IO.File]::Create(
+                      (Join-Path $PWD $File)
+                  )
+
+                  try {
+                      $icon.Save($stream)
+                  }
+                  finally {
+                      $stream.Dispose()
+                      $icon.Dispose()
+                  }
+
+                  $pen.Dispose()
+                  $outline.Dispose()
+                  $bgBrush.Dispose()
+                  $fgBrush.Dispose()
+              }
+              finally {
+                  $graphics.Dispose()
+                  $bitmap.Dispose()
+              }
+          }
+
+          Create-AudioIcon "src/Headphones.ico" 0
+          Create-AudioIcon "src/Speakers.ico" 1
+          Create-AudioIcon "src/Other.ico" 2
+
+      - name: Create project
+        shell: pwsh
+        run: |
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>WinExe</OutputType>
+              <TargetFramework>net10.0-windows</TargetFramework>
+              <UseWindowsForms>true</UseWindowsForms>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <AssemblyName>AudioSwitch</AssemblyName>
+              <RootNamespace>AudioSwitch</RootNamespace>
+              <Version>1.1.0</Version>
+              <Company>PONCHICK10</Company>
+              <Product>AudioSwitch</Product>
+              <ApplicationIcon>Headphones.ico</ApplicationIcon>
+              <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+            </PropertyGroup>
+
+            <ItemGroup>
+              <PackageReference
+                Include="NAudio.Wasapi"
+                Version="2.2.1" />
+
+              <EmbeddedResource Include="Headphones.ico" />
+              <EmbeddedResource Include="Speakers.ico" />
+              <EmbeddedResource Include="Other.ico" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content src/AudioSwitch.csproj -Encoding utf8
+
+      - name: Create application
+        shell: pwsh
+        run: |
+          @'
+          using System;
+          using System.Drawing;
+          using System.Windows.Forms;
+          using System.Runtime.InteropServices;
+          using System.Reflection;
+          using System.Diagnostics;
+          using Microsoft.Win32;
+          using NAudio.CoreAudioApi;
+
+          namespace AudioSwitch;
+
+          [ComImport]
+          [Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]
+          internal class PolicyConfig
+          {
+          }
+
+          [ComImport]
+          [Guid("F8679F50-850A-41CF-9C72-430F290290C8")]
+          [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          internal interface IPolicyConfig
+          {
+              void GetMixFormat();
+              void GetDeviceFormat();
+              void ResetDeviceFormat();
+              void SetDeviceFormat();
+              void GetProcessingPeriod();
+              void SetProcessingPeriod();
+              void GetShareMode();
+              void SetShareMode();
+              void GetPropertyValue();
+              void SetPropertyValue();
+
+              [PreserveSig]
+              int SetDefaultEndpoint(
+                  [MarshalAs(UnmanagedType.LPWStr)] string id,
+                  int role);
+
+              void SetEndpointVisibility();
+          }
+
+          internal static class Program
+          {
+              [STAThread]
+              static void Main()
+              {
+                  using var mutex = new Mutex(
+                      true,
+                      @"Local\AudioSwitchTrayApp",
+                      out bool first);
+
+                  if (!first)
+                      return;
+
+                  ApplicationConfiguration.Initialize();
+
+                  try
+                  {
+                      using var context = new TrayApp();
+                      Application.Run(context);
+                  }
+                  catch (Exception ex)
+                  {
+                      MessageBox.Show(
+                          ex.Message,
+                          "AudioSwitch",
+                          MessageBoxButtons.OK,
+                          MessageBoxIcon.Error);
+                  }
+
+                  GC.KeepAlive(mutex);
+              }
+          }
+
+          internal sealed class TrayApp : ApplicationContext
+          {
+              private const string HeadphoneName =
+                  "Наушники (High Definition Audio Device)";
+
+              private const string SpeakerName =
+                  "Динамики (High Definition Audio Device)";
+
+              private const string RunKey =
+                  @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+              private readonly MMDeviceEnumerator audio = new();
+
+              private readonly NotifyIcon tray = new();
+
+              private readonly ContextMenuStrip menu = new();
+
+              private readonly ToolStripMenuItem headphonesItem =
+                  new("Наушники");
+
+              private readonly ToolStripMenuItem speakersItem =
+                  new("Динамики");
+
+              private readonly ToolStripMenuItem startupItem =
+                  new("Автозапуск");
+
+              private readonly System.Windows.Forms.Timer timer =
+                  new() { Interval = 2000 };
+
+              private readonly Icon headphonesIcon =
+                  LoadIcon("Headphones.ico");
+
+              private readonly Icon speakersIcon =
+                  LoadIcon("Speakers.ico");
+
+              private readonly Icon otherIcon =
+                  LoadIcon("Other.ico");
+
+              private string? headphoneId;
+              private string? speakerId;
+
+              private bool switching;
+              private int scanCounter;
+
+              public TrayApp()
+              {
+                  tray.Icon = otherIcon;
+                  tray.Text = "AudioSwitch";
+                  tray.Visible = true;
+
+                  BuildMenu();
+
+                  tray.MouseClick += (_, e) =>
+                  {
+                      if (e.Button == MouseButtons.Left)
+                          Toggle();
+                  };
+
+                  try
+                  {
+                      ScanDevices();
+                      RefreshIcon();
+                  }
+                  catch (Exception ex)
+                  {
+                      ShowError(ex.Message);
+                  }
+
+                  timer.Tick += (_, _) =>
+                  {
+                      try
+                      {
+                          scanCounter++;
+
+                          if (scanCounter >= 5)
+                          {
+                              ScanDevices();
+                              scanCounter = 0;
+                          }
+
+                          RefreshIcon();
+                      }
+                      catch
+                      {
+                          tray.Icon = otherIcon;
+                          tray.Text = "AudioSwitch — Нет устройства";
+                      }
+                  };
+
+                  timer.Start();
+              }
+
+              private static Icon LoadIcon(string name)
+              {
+                  var assembly = Assembly.GetExecutingAssembly();
+
+                  using var stream =
+                      assembly.GetManifestResourceStream(
+                          "AudioSwitch." + name)
+                      ?? throw new InvalidOperationException(
+                          "Не найдена иконка: " + name);
+
+                  using var temporary = new Icon(stream);
+
+                  return (Icon)temporary.Clone();
+              }
+
+              private void BuildMenu()
+              {
+                  menu.ShowImageMargin = true;
+
+                  var title = new ToolStripMenuItem(
+                      "AudioSwitch 1.1.0")
+                  {
+                      Enabled = false
+                  };
+
+                  menu.Items.Add(title);
+                  menu.Items.Add(new ToolStripSeparator());
+
+                  headphonesItem.Click += (_, _) =>
+                      SelectDevice(true);
+
+                  speakersItem.Click += (_, _) =>
+                      SelectDevice(false);
+
+                  menu.Items.Add(headphonesItem);
+                  menu.Items.Add(speakersItem);
+
+                  menu.Items.Add(new ToolStripSeparator());
+
+                  startupItem.Checked = IsStartupEnabled();
+
+                  startupItem.Click += (_, _) =>
+                  {
+                      try
+                      {
+                          SetStartup(!IsStartupEnabled());
+                          startupItem.Checked = IsStartupEnabled();
+                      }
+                      catch (Exception ex)
+                      {
+                          ShowError(ex.Message);
+                      }
+                  };
+
+                  menu.Items.Add(startupItem);
+
+                  menu.Items.Add(
+                      "Настройки звука",
+                      null,
+                      (_, _) =>
+                      {
+                          try
+                          {
+                              Process.Start(new ProcessStartInfo
+                              {
+                                  FileName = "ms-settings:sound",
+                                  UseShellExecute = true
+                              });
+                          }
+                          catch (Exception ex)
+                          {
+                              ShowError(ex.Message);
+                          }
+                      });
+
+                  menu.Items.Add(
+                      "Обновить устройства",
+                      null,
+                      (_, _) =>
+                      {
+                          try
+                          {
+                              ScanDevices();
+                              RefreshIcon();
+                          }
+                          catch (Exception ex)
+                          {
+                              ShowError(ex.Message);
+                          }
+                      });
+
+                  menu.Items.Add(new ToolStripSeparator());
+
+                  menu.Items.Add(
+                      "Выход",
+                      null,
+                      (_, _) => ExitThread());
+
+                  tray.ContextMenuStrip = menu;
+              }
+
+              private void ScanDevices()
+              {
+                  headphoneId = null;
+                  speakerId = null;
+
+                  var devices = audio.EnumerateAudioEndPoints(
+                      DataFlow.Render,
+                      DeviceState.Active);
+
+                  foreach (var device in devices)
+                  {
+                      using (device)
+                      {
+                          string name = device.FriendlyName;
+
+                          if (string.Equals(
+                              name,
+                              HeadphoneName,
+                              StringComparison.OrdinalIgnoreCase))
+                          {
+                              headphoneId = device.ID;
+                          }
+
+                          if (string.Equals(
+                              name,
+                              SpeakerName,
+                              StringComparison.OrdinalIgnoreCase))
+                          {
+                              speakerId = device.ID;
+                          }
+                      }
+                  }
+              }
+
+              private string GetCurrentId()
+              {
+                  using var device =
+                      audio.GetDefaultAudioEndpoint(
+                          DataFlow.Render,
+                          Role.Console);
+
+                  return device.ID;
+              }
+
+              private void Toggle()
+              {
+                  if (switching) return;
+
+                  try
+                  {
+                      ScanDevices();
+
+                      string current = GetCurrentId();
+
+                      SelectDevice(current != headphoneId);
+                  }
+                  catch (Exception ex)
+                  {
+                      ShowError(ex.Message);
+                  }
+              }
+
+              private void SelectDevice(bool headphones)
+              {
+                  if (switching) return;
+
+                  switching = true;
+
+                  try
+                  {
+                      ScanDevices();
+
+                      string? id =
+                          headphones ? headphoneId : speakerId;
+
+                      if (string.IsNullOrWhiteSpace(id))
+                      {
+                          ShowError(headphones
+                              ? "Наушники не найдены."
+                              : "Динамики не найдены.");
+
+                          return;
+                      }
+
+                      var policy =
+                          (IPolicyConfig)new PolicyConfig();
+
+                      try
+                      {
+                          for (int role = 0; role < 3; role++)
+                          {
+                              int result =
+                                  policy.SetDefaultEndpoint(id, role);
+
+                              Marshal.ThrowExceptionForHR(result);
+                          }
+                      }
+                      finally
+                      {
+                          Marshal.ReleaseComObject(policy);
+                      }
+
+                      RefreshIcon();
+                  }
+                  catch (Exception ex)
+                  {
+                      ShowError(
+                          "Не удалось переключить звук: " +
+                          ex.Message);
+                  }
+                  finally
+                  {
+                      switching = false;
+                  }
+              }
+
+              private void RefreshIcon()
+              {
+                  string current = GetCurrentId();
+
+                  bool headphones =
+                      current == headphoneId;
+
+                  bool speakers =
+                      current == speakerId;
+
+                  headphonesItem.Checked = headphones;
+                  speakersItem.Checked = speakers;
+
+                  Icon selectedIcon;
+                  string tooltip;
+
+                  if (headphones)
+                  {
+                      selectedIcon = headphonesIcon;
+                      tooltip = "AudioSwitch — Наушники";
+                  }
+                  else if (speakers)
+                  {
+                      selectedIcon = speakersIcon;
+                      tooltip = "AudioSwitch — Динамики";
+                  }
+                  else
+                  {
+                      selectedIcon = otherIcon;
+                      tooltip = "AudioSwitch — Другое устройство";
+                  }
+
+                  if (tray.Icon != selectedIcon)
+                      tray.Icon = selectedIcon;
+
+                  if (tray.Text != tooltip)
+                      tray.Text = tooltip;
+              }
+
+              private static bool IsStartupEnabled()
+              {
+                  using var key =
+                      Registry.CurrentUser.OpenSubKey(RunKey);
+
+                  return key?.GetValue("AudioSwitch") != null;
+              }
+
+              private static void SetStartup(bool enabled)
+              {
+                  using var key =
+                      Registry.CurrentUser.CreateSubKey(RunKey);
+
+                  if (enabled)
+                  {
+                      key.SetValue(
+                          "AudioSwitch",
+                          "\"" + Application.ExecutablePath + "\"");
+                  }
+                  else
+                  {
+                      key.DeleteValue("AudioSwitch", false);
+                  }
+              }
+
+              private void ShowError(string message)
+              {
+                  tray.ShowBalloonTip(
+                      3500,
+                      "AudioSwitch",
+                      message,
+                      ToolTipIcon.Warning);
+              }
+
+              protected override void Dispose(bool disposing)
+              {
+                  if (disposing)
+                  {
+                      timer.Stop();
+                      timer.Dispose();
+
+                      tray.Visible = false;
+                      tray.Dispose();
+
+                      menu.Dispose();
+
+                      headphonesIcon.Dispose();
+                      speakersIcon.Dispose();
+                      otherIcon.Dispose();
+
+                      audio.Dispose();
+                  }
+
+                  base.Dispose(disposing);
+              }
+          }
+          '@ | Set-Content src/Program.cs -Encoding utf8
+
+      - name: Build AudioSwitch
+        shell: pwsh
+        run: |
+          dotnet publish src/AudioSwitch.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o publish
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "AudioSwitch compilation failed"
+          }
+
+      - name: Create portable version
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path publish/* `
+            -DestinationPath output/AudioSwitch-Portable.zip `
+            -Force
+
+      - name: Prepare Inno Setup
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+
+          if (!(Test-Path $compiler)) {
+              choco install innosetup -y --no-progress
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Inno Setup installation failed"
+              }
+          }
+
+          if (!(Test-Path $compiler)) {
+              throw "Inno Setup compiler not found"
+          }
+
+          "INNO_COMPILER=$compiler" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Create AudioSwitch installer
+        shell: pwsh
+        run: |
+          @'
+          [Setup]
+          AppId={{C543A2B1-D820-4B83-A192-F6302AF11495}
+          AppName=AudioSwitch
+          AppVersion=1.1.0
+          AppPublisher=PONCHICK10
+          AppPublisherURL=https://github.com/PONCHICK10/AudioSwitch
+          DefaultDirName={localappdata}\AudioSwitch
+          DefaultGroupName=AudioSwitch
+          DisableProgramGroupPage=yes
+          OutputDir=output
+          OutputBaseFilename=AudioSwitch-Setup
+          SetupIconFile=src\Headphones.ico
+          UninstallDisplayIcon={app}\AudioSwitch.exe
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          CloseApplications=yes
+          RestartApplications=no
+          AppMutex=Local\AudioSwitchTrayApp
+
+          [Languages]
+          Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"
+          Name: "startup"; Description: "Запускать AudioSwitch вместе с Windows"
+
+          [Files]
+          Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{userprograms}\AudioSwitch"; Filename: "{app}\AudioSwitch.exe"
+          Name: "{userdesktop}\AudioSwitch"; Filename: "{app}\AudioSwitch.exe"; Tasks: desktopicon
+
+          [Registry]
+          Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AudioSwitch"; ValueData: """{app}\AudioSwitch.exe"""; Tasks: startup; Flags: uninsdeletevalue
+
+          [Run]
+          Filename: "{app}\AudioSwitch.exe"; Description: "Запустить AudioSwitch"; Flags: nowait postinstall skipifsilent
+
+          [Code]
+          procedure CurStepChanged(CurStep: TSetupStep);
+          begin
+            if (CurStep = ssPostInstall) and
+               (not WizardIsTaskSelected('startup')) then
+              RegDeleteValue(HKCU,
+                'Software\Microsoft\Windows\CurrentVersion\Run',
+                'AudioSwitch');
+          end;
+
+          procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+          begin
+            if CurUninstallStep = usPostUninstall then
+              RegDeleteValue(HKCU,
+                'Software\Microsoft\Windows\CurrentVersion\Run',
+                'AudioSwitch');
+          end;
+          '@ | Set-Content AudioSwitch.iss -Encoding utf8BOM
+
+          & $env:INNO_COMPILER AudioSwitch.iss
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Installer compilation failed"
+          }
+
+      - name: Generate checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem output -File |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+              "$hash  $($_.Name)"
+            } | Set-Content output/SHA256SUMS.txt -Encoding utf8
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioSwitch-1.1.0
+          path: output/*
+          if-no-files-found: error
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v1.1.0-build.${{ github.run_number }}.${{ github.run_attempt }}"
+
+          gh release create $tag `
+            output/AudioSwitch-Setup.exe `
+            output/AudioSwitch-Portable.zip `
+            output/SHA256SUMS.txt `
+            --target "${{ github.sha }}" `
+            --title "AudioSwitch 1.1.0 — Monochrome Edition" `
+            --notes "Чёрно-белые иконки. Переключение между наушниками и динамиками одним кликом. Windows 11 x64." `
+            --latest
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Release publishing failed"
+          }
